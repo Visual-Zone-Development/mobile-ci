@@ -143,6 +143,9 @@ The workflows assume this shape; keep to it and nothing in them needs changing.
   with the name "\<App\> Beta" and a marked icon under `android/app/src/beta/res`.
 - **iOS**: `ios/App/App.xcodeproj`, scheme `App`, Swift Package Manager, automatic signing, and
   the Release configuration's bundle id equal to the store app id.
+  iOS builds run on GitHub's `xcode-27` image with Xcode pinned by `XCODE_VERSION` in
+  `beta.yml` and `release.yml` (App Store Connect needs the iOS 27 SDK from April 2027). To move
+  to a newer Xcode, change that pin in both files; the build stops if the iOS SDK is below 27.
 
 `landfall-ui/android/app/build.gradle` and `pushplay/apps/mobile/android/app/build.gradle` are
 the reference implementations.

@@ -206,7 +206,12 @@ jobs:
   ios:
     name: TestFlight
     needs: version
-    runs-on: macos-latest
+    # Apple requires the iOS 27 SDK (Xcode 27+) for uploads from April 2027 (ITMS-90725), and
+    # macos-latest still ships Xcode 26. The xcode-27 image has it; pin the version so a runner
+    # image change can't silently move us to another Xcode.
+    runs-on: xcode-27
+    env:
+      XCODE_VERSION: "27.1"
     timeout-minutes: 60
     permissions:
       contents: read
@@ -240,6 +245,17 @@ jobs:
 
       - if: steps.key.outputs.ready == 'true'
         run: npm ci --no-audit --no-fund
+
+      - name: Use Xcode ${{ env.XCODE_VERSION }}
+        if: steps.key.outputs.ready == 'true'
+        run: |
+          sudo xcode-select -s "/Applications/Xcode_$XCODE_VERSION.app"
+          sdk=$(xcrun --sdk iphoneos --show-sdk-version)
+          echo "iOS SDK $sdk"
+          if [ "${sdk%%.*}" -lt 27 ]; then
+            echo "::error::iOS SDK $sdk is too old: App Store Connect needs iOS 27 SDK or later from April 2027 (ITMS-90725)."
+            exit 1
+          fi
 
       - name: Build the web bundle
         if: steps.key.outputs.ready == 'true'
