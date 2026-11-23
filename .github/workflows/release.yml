@@ -274,6 +274,144 @@ jobs:
       # Distribution" override here), and that profile needs at least one registered device on
       # the team. The export below re-signs for the App Store; cloud signing creates that
       # certificate, which needs an API key with the Admin role.
+      #
+      # The archive's development certificate is the catch: its private key only ever lives in
+      # this fresh runner's keychain, so Xcode asks Apple for a NEW "Apple Development: Created
+      # via API" certificate on every run. The team holds a limited number, and once they are
+      # used up the archive fails with "Your account has reached the maximum number of
+      # certificates". So this step notes which certificates the team has before the archive,
+      # and the last step revokes the development certificate this run created. It revokes a
+      # certificate only when all three hold: it did not exist before the archive, it is a
+      # development certificate, and its serial number matches a certificate in this runner's
+      # keychain. A certificate another app's run created at the same time is not in this
+      # keychain, so it is left alone, and so is every other type (distribution, Developer ID,
+      # push).
+      - name: Note the team's certificates
+        id: certs
+        if: steps.key.outputs.ready == 'true'
+        env:
+          KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          # The script is written out here because a reusable workflow can't read files from
+          # this repo. tests/signing-certs.test.mjs extracts and tests this exact text.
+          cat > "$RUNNER_TEMP/signing-certs.mjs" <<'SCRIPT'
+          // signing-certs.mjs snapshot|cleanup
+          //   snapshot: write the ids of every certificate in the team to STATE_FILE.
+          //   cleanup:  revoke the development certificates this run created (see release.yml).
+          // Env: KEY_ID, ISSUER_ID, KEY_PATH (the .p8), STATE_FILE; ASC_API and LOCAL_CERTS_PEM are
+          // for tests. Never prints the key or the token.
+          import crypto from 'node:crypto';
+          import fs from 'node:fs';
+          import { execFileSync } from 'node:child_process';
+
+          const API = process.env.ASC_API || 'https://api.appstoreconnect.apple.com';
+          const DEV_TYPES = new Set(['DEVELOPMENT', 'IOS_DEVELOPMENT']);
+          const { KEY_ID, ISSUER_ID, KEY_PATH, STATE_FILE } = process.env;
+
+          const b64url = (b) => Buffer.from(b).toString('base64url');
+          function token() {
+            const now = Math.floor(Date.now() / 1000);
+            const head = b64url(JSON.stringify({ alg: 'ES256', kid: KEY_ID, typ: 'JWT' }));
+            const body = b64url(JSON.stringify({ iss: ISSUER_ID, iat: now, exp: now + 600, aud: 'appstoreconnect-v1' }));
+            const sig = crypto.sign('sha256', Buffer.from(`${head}.${body}`), {
+              key: fs.readFileSync(KEY_PATH), dsaEncoding: 'ieee-p1363',
+            });
+            return `${head}.${body}.${b64url(sig)}`;
+          }
+
+          async function api(method, url, jwt) {
+            const res = await fetch(url.startsWith('http') ? url : API + url, {
+              method, headers: { Authorization: `Bearer ${jwt}` },
+            });
+            if (!res.ok) throw new Error(`${method} ${url.replace(API, '')}: HTTP ${res.status}`);
+            return res.status === 204 ? null : res.json();
+          }
+
+          async function listCertificates(jwt) {
+            const all = [];
+            let next = '/v1/certificates?limit=200&fields[certificates]=certificateType,serialNumber,name,displayName,expirationDate';
+            while (next) {
+              const page = await api('GET', next, jwt);
+              all.push(...page.data);
+              next = page.links?.next;
+            }
+            return all;
+          }
+
+          // Serial numbers as Apple and node print them can differ in case and leading zeros.
+          const serial = (s) => String(s || '').toUpperCase().replace(/^0+/, '');
+
+          function localSerials() {
+            let pem = '';
+            if (process.env.LOCAL_CERTS_PEM) {
+              pem = fs.readFileSync(process.env.LOCAL_CERTS_PEM, 'utf8');
+            } else {
+              for (const name of ['Apple Development', 'iPhone Developer']) {
+                try {
+                  pem += execFileSync('security', ['find-certificate', '-a', '-c', name, '-p'], { encoding: 'utf8' });
+                } catch { /* none with that name */ }
+              }
+            }
+            const blocks = pem.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g) || [];
+            return new Set(blocks.map((b) => serial(new crypto.X509Certificate(b).serialNumber)));
+          }
+
+          export function pickToRevoke(before, after, local) {
+            const known = new Set(before);
+            return after.filter((c) => !known.has(c.id)
+              && DEV_TYPES.has(c.attributes.certificateType)
+              && local.has(serial(c.attributes.serialNumber)));
+          }
+
+          const describe = (c) => `${c.id} (${c.attributes.certificateType}, "${c.attributes.displayName || c.attributes.name}", expires ${String(c.attributes.expirationDate).slice(0, 10)})`;
+
+          async function main(mode) {
+            const jwt = token();
+            const certs = await listCertificates(jwt);
+            if (mode === 'snapshot') {
+              fs.writeFileSync(STATE_FILE, JSON.stringify(certs.map((c) => c.id)));
+              const dev = certs.filter((c) => DEV_TYPES.has(c.attributes.certificateType)).length;
+              console.log(`The team has ${certs.length} certificates, ${dev} of them development.`);
+              return;
+            }
+            const before = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+            const local = localSerials();
+            const revoke = pickToRevoke(before, certs, local);
+            const knownBefore = new Set(before);
+            for (const c of certs.filter((c) => !knownBefore.has(c.id) && !revoke.includes(c))) {
+              console.log(`Left alone, not this run's: ${describe(c)}`);
+            }
+            if (revoke.length === 0) {
+              const newDev = certs.filter((c) => !knownBefore.has(c.id) && DEV_TYPES.has(c.attributes.certificateType));
+              if (newDev.length && local.size === 0) {
+                console.log(`::warning::${newDev.length} development certificate(s) appeared during the run, but this runner's keychain holds none, so none is provably this run's and none was revoked. Check the list at developer.apple.com.`);
+              } else {
+                console.log('This run created no development certificate, so there is nothing to revoke.');
+              }
+              return;
+            }
+            const failed = [];
+            for (const c of revoke) {
+              try {
+                await api('DELETE', `/v1/certificates/${encodeURIComponent(c.id)}`, jwt);
+                console.log(`Revoked this run's certificate ${describe(c)}`);
+              } catch (e) {
+                failed.push(c);
+                console.log(`::warning::Could not revoke this run's certificate ${describe(c)}: ${e.message}. Revoke it at developer.apple.com, or the team runs out of certificates.`);
+              }
+            }
+            if (failed.length) process.exitCode = 1;
+          }
+
+          const mode = process.argv[2];
+          if (mode === 'snapshot' || mode === 'cleanup') {
+            main(mode).catch((e) => { console.log(`::error::${mode}: ${e.message}`); process.exit(1); });
+          }
+          SCRIPT
+          KEY_PATH="$RUNNER_TEMP/asc/AuthKey_$KEY_ID.p8" STATE_FILE="$RUNNER_TEMP/certs-before.json" \
+            node "$RUNNER_TEMP/signing-certs.mjs" snapshot
+
       - name: Archive
         if: steps.key.outputs.ready == 'true'
         working-directory: ${{ inputs.cap_dir }}/ios/App
@@ -323,4 +461,19 @@ jobs:
             -allowProvisioningUpdates \
             -authenticationKeyPath "$RUNNER_TEMP/asc/AuthKey_$KEY_ID.p8" \
             -authenticationKeyID "$KEY_ID" -authenticationKeyIssuerID "$ISSUER_ID"
-          rm -rf "$RUNNER_TEMP/asc"
+
+      # Runs also when the archive or the upload failed, or the run was cancelled, as long as the
+      # certificates were noted first. Without that list it can't tell which certificate is new,
+      # so it revokes nothing. If a revoke fails the step fails, so the leftover is visible.
+      - name: Revoke this run's development certificate
+        if: always() && steps.certs.outcome == 'success'
+        env:
+          KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          KEY_PATH="$RUNNER_TEMP/asc/AuthKey_$KEY_ID.p8" STATE_FILE="$RUNNER_TEMP/certs-before.json" \
+            node "$RUNNER_TEMP/signing-certs.mjs" cleanup
+
+      - name: Remove the API key
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/asc"
