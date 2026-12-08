@@ -38,7 +38,26 @@ on:
         description: "Also compile the iOS app for the simulator (no signing). Uses a macOS runner."
         type: boolean
         default: false
+      source_repository:
+        description: "Build this repo's source instead of the caller's: a repo name in the caller's organization, e.g. pushplay. For a public repo that builds a private one. Needs source_app_client_id and the SOURCE_APP_PRIVATE_KEY secret."
+        type: string
+        default: ""
+      source_ref:
+        description: "With source_repository: the commit to build. Pass a full commit id so every job builds the same one."
+        type: string
+        default: ""
+      source_ref_name:
+        description: "With source_repository: the branch that commit came from, for the testers' release notes."
+        type: string
+        default: ""
+      source_app_client_id:
+        description: "With source_repository: client id of a GitHub App installed on that repo with read access to its contents."
+        type: string
+        default: ""
     secrets:
+      # With source_repository: the private key of the GitHub App that reads it.
+      SOURCE_APP_PRIVATE_KEY:
+        required: false
       ANDROID_TEST_KEYSTORE_BASE64:
         required: false
       ANDROID_TEST_KEYSTORE_PASSWORD:
@@ -55,7 +74,25 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
+      # Building another repo's source (source_repository): a read-only token for it from the
+      # caller's GitHub App. It lasts an hour and is revoked when the job ends.
+      - name: Get a token for the source repo
+        id: source-token
+        if: inputs.source_repository != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ inputs.source_app_client_id }}
+          private-key: ${{ secrets.SOURCE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ inputs.source_repository }}
+          permission-contents: read
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.source_repository && format('{0}/{1}', github.repository_owner, inputs.source_repository) || github.repository }}
+          ref: ${{ inputs.source_ref }}
+          token: ${{ steps.source-token.outputs.token || github.token }}
+          persist-credentials: false
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -84,8 +121,9 @@ jobs:
           code=$(( ( $(date -u +%s) - 1767225600 ) / 60 ))
           echo "code=$code" >> "$GITHUB_OUTPUT"
           echo "name=$base+$code" >> "$GITHUB_OUTPUT"
-          echo "build=beta $code.${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
-          echo "Building $base+$code-beta (${GITHUB_SHA::7})"
+          sha=$(git rev-parse --short=7 HEAD)
+          echo "build=beta $code.$sha" >> "$GITHUB_OUTPUT"
+          echo "Building $base+$code-beta ($sha)"
 
       - name: Build the web bundle
         env:
@@ -118,23 +156,28 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_TEST_KEYSTORE_PASSWORD }}
           ANDROID_VERSION_CODE: ${{ steps.version.outputs.code }}
           ANDROID_VERSION_NAME: ${{ steps.version.outputs.name }}
-        run: ./gradlew assembleBeta --no-daemon
+          # Another repo's source: this log may be public, so keep the build's output short.
+          QUIET: ${{ inputs.source_repository && '--quiet' || '' }}
+        run: ./gradlew assembleBeta --no-daemon $QUIET
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.slug }}-beta-${{ steps.version.outputs.code }}
           path: ${{ inputs.cap_dir }}/android/app/build/outputs/apk/beta/app-beta.apk
-          retention-days: 14
+          # Another repo's source: the artifact may be public, so it is kept only briefly.
+          retention-days: ${{ inputs.source_repository && 1 || 14 }}
           if-no-files-found: error
 
       - name: Send it to testers (Firebase App Distribution)
-        if: github.event_name == 'push' || inputs.distribute
+        # A push sends the build to testers, except when the caller builds another repo's source:
+        # there a push is only how the build was asked for, and distribute decides.
+        if: (github.event_name == 'push' && inputs.source_repository == '') || inputs.distribute
         env:
           FIREBASE_APP_ID: ${{ inputs.firebase_app_id }}
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
           APK: ${{ inputs.cap_dir }}/android/app/build/outputs/apk/beta/app-beta.apk
           GROUP: ${{ inputs.slug }}-testers
-          BRANCH: ${{ github.ref_name }}
+          BRANCH: ${{ inputs.source_ref_name || github.ref_name }}
         run: |
           if [ -z "$FIREBASE_APP_ID" ] || [ -z "$FIREBASE_SERVICE_ACCOUNT" ]; then
             echo "::warning::FIREBASE_BETA_APP_ID (variable) / FIREBASE_SERVICE_ACCOUNT (secret) are not set, so the APK is only kept as this run's artifact."
@@ -164,7 +207,25 @@ jobs:
       XCODE_VERSION: "27.1"
     timeout-minutes: 45
     steps:
+      # Building another repo's source (source_repository): a read-only token for it from the
+      # caller's GitHub App. It lasts an hour and is revoked when the job ends.
+      - name: Get a token for the source repo
+        id: source-token
+        if: inputs.source_repository != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ inputs.source_app_client_id }}
+          private-key: ${{ secrets.SOURCE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ inputs.source_repository }}
+          permission-contents: read
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.source_repository && format('{0}/{1}', github.repository_owner, inputs.source_repository) || github.repository }}
+          ref: ${{ inputs.source_ref }}
+          token: ${{ steps.source-token.outputs.token || github.token }}
+          persist-credentials: false
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -194,10 +255,12 @@ jobs:
 
       - name: Build for the simulator
         working-directory: ${{ inputs.cap_dir }}/ios/App
+        env:
+          QUIET: ${{ inputs.source_repository && '-quiet' || '' }}
         run: |
           xcodebuild -version
           xcodebuild -project App.xcodeproj -scheme App -configuration Debug \
             -destination 'generic/platform=iOS Simulator' \
             -derivedDataPath "$RUNNER_TEMP/DerivedData" \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            build
+            $QUIET build
