@@ -226,6 +226,30 @@ The script is written out inside `release.yml` (a reusable workflow can't read t
 files) and `tests/signing-certs.test.mjs` runs that exact text against a mock App Store Connect
 API: `node --test tests/*.test.mjs`. The **Test** workflow runs it on every pull request.
 
+## Building a private app from a public repo
+
+GitHub doesn't bill a public repo's Actions minutes, and the iOS job's minutes cost ten times a
+Linux one in a private repo. So an app whose source is private can be built from a public repo
+of the same organization (PushPlay builds from `pushplay-releases`): the callers live in the
+public repo and pass
+
+- `source_repository`: the private repo's name, e.g. `pushplay`;
+- `source_ref`: the full id of the commit to build (the caller resolves the branch once, so
+  every job builds the same commit), and for the beta `source_ref_name`, the branch's name;
+- `source_app_client_id`, and the secret `SOURCE_APP_PRIVATE_KEY`: a GitHub App installed on
+  the private repo with read access to its contents. Each job gets a one-hour, read-only token
+  from it.
+
+What differs from an app that builds in its own repo:
+
+- The settings in section 3 go on the **public** repo, and so do the `mobile-v…` tags: the
+  version is counted there, and the App never needs to write to the source.
+- A push to the public repo is only how a build was asked for, so the beta is sent to testers
+  only when `distribute` is true.
+- The public repo's logs and artifacts are public: Gradle and Xcode run quietly, and the APK
+  or App Bundle is kept as an artifact for one day.
+- The callers must never run for a pull request, or a fork could reach the settings.
+
 ## Changing the process
 
 Change it here, not in an app repo, so every app gets it. The callers use `@main`, so a merge to

@@ -44,7 +44,22 @@ on:
         description: "Prefix of the release tags."
         type: string
         default: "mobile-v"
+      source_repository:
+        description: "Build this repo's source instead of the caller's: a repo name in the caller's organization, e.g. pushplay. For a public repo that builds a private one. Needs source_app_client_id and the SOURCE_APP_PRIVATE_KEY secret."
+        type: string
+        default: ""
+      source_ref:
+        description: "With source_repository: the commit to build. Pass a full commit id so every job builds the same one."
+        type: string
+        default: ""
+      source_app_client_id:
+        description: "With source_repository: client id of a GitHub App installed on that repo with read access to its contents."
+        type: string
+        default: ""
     secrets:
+      # With source_repository: the private key of the GitHub App that reads it.
+      SOURCE_APP_PRIVATE_KEY:
+        required: false
       ANDROID_UPLOAD_KEYSTORE_BASE64:
         required: false
       ANDROID_UPLOAD_KEYSTORE_PASSWORD:
@@ -83,6 +98,8 @@ jobs:
           INPUT: ${{ inputs.version }}
           FIRST: ${{ inputs.first_version }}
           PREFIX: ${{ inputs.tag_prefix }}
+          SOURCE: ${{ inputs.source_repository }}
+          SOURCE_REF: ${{ inputs.source_ref }}
         run: |
           latest=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$PREFIX" --jq '.[].ref' \
             | sed "s#^refs/tags/$PREFIX##" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1 || true)
@@ -109,6 +126,7 @@ jobs:
           echo "code=$code" >> "$GITHUB_OUTPUT"
           echo "Newest tag: ${latest:-none}. Building $raw (build $code), tagged $tag."
           echo "### $raw (build $code)" >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$SOURCE" ]; then echo "Source: $SOURCE at ${SOURCE_REF:-its default branch}. The tag $tag is on this repo, which builds it." >> "$GITHUB_STEP_SUMMARY"; fi
 
   android:
     name: Google Play internal testing
@@ -118,7 +136,25 @@ jobs:
     permissions:
       contents: read
     steps:
+      # Building another repo's source (source_repository): a read-only token for it from the
+      # caller's GitHub App. It lasts an hour and is revoked when the job ends.
+      - name: Get a token for the source repo
+        id: source-token
+        if: inputs.source_repository != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ inputs.source_app_client_id }}
+          private-key: ${{ secrets.SOURCE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ inputs.source_repository }}
+          permission-contents: read
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.source_repository && format('{0}/{1}', github.repository_owner, inputs.source_repository) || github.repository }}
+          ref: ${{ inputs.source_ref }}
+          token: ${{ steps.source-token.outputs.token || github.token }}
+          persist-credentials: false
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -168,14 +204,17 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_UPLOAD_KEY_PASSWORD || secrets.ANDROID_UPLOAD_KEYSTORE_PASSWORD }}
           ANDROID_VERSION_CODE: ${{ needs.version.outputs.code }}
           ANDROID_VERSION_NAME: ${{ needs.version.outputs.name }}
-        run: ./gradlew bundleRelease --no-daemon
+          # Another repo's source: this log may be public, so keep the build's output short.
+          QUIET: ${{ inputs.source_repository && '--quiet' || '' }}
+        run: ./gradlew bundleRelease --no-daemon $QUIET
 
       - if: steps.key.outputs.ready == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.slug }}-${{ needs.version.outputs.name }}-aab
           path: ${{ inputs.cap_dir }}/android/app/build/outputs/bundle/release/app-release.aab
-          retention-days: 30
+          # Another repo's source: the artifact may be public, so it is kept only briefly.
+          retention-days: ${{ inputs.source_repository && 1 || 30 }}
           if-no-files-found: error
 
       - name: Check the Play service account
@@ -234,8 +273,26 @@ jobs:
           printf '%s' "$KEY_P8" > "$RUNNER_TEMP/asc/AuthKey_$KEY_ID.p8"
           echo "ready=true" >> "$GITHUB_OUTPUT"
 
+      # Building another repo's source (source_repository): a read-only token for it from the
+      # caller's GitHub App. It lasts an hour and is revoked when the job ends.
+      - name: Get a token for the source repo
+        id: source-token
+        if: steps.key.outputs.ready == 'true' && inputs.source_repository != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ inputs.source_app_client_id }}
+          private-key: ${{ secrets.SOURCE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ inputs.source_repository }}
+          permission-contents: read
+
       - if: steps.key.outputs.ready == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.source_repository && format('{0}/{1}', github.repository_owner, inputs.source_repository) || github.repository }}
+          ref: ${{ inputs.source_ref }}
+          token: ${{ steps.source-token.outputs.token || github.token }}
+          persist-credentials: false
 
       - if: steps.key.outputs.ready == 'true'
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -419,6 +476,7 @@ jobs:
           TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          QUIET: ${{ inputs.source_repository && '-quiet' || '' }}
         run: |
           xcodebuild -version
           xcodebuild -project App.xcodeproj -scheme App -configuration Release \
@@ -430,7 +488,7 @@ jobs:
             DEVELOPMENT_TEAM="$TEAM_ID" CODE_SIGN_STYLE=Automatic \
             MARKETING_VERSION="${{ needs.version.outputs.name }}" \
             CURRENT_PROJECT_VERSION="${{ needs.version.outputs.code }}" \
-            archive
+            $QUIET archive
 
       # destination=upload sends the build straight to App Store Connect, where it appears in
       # TestFlight after processing (about 15 minutes). Internal testers get it without review.
